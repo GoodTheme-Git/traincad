@@ -3643,11 +3643,17 @@ function walk() {
     for (let i = 0; i < arr.length; i++) {
       const q = arr[i], d = defs.find(e => e.ref === q.ref); if (!d) continue;
       const seg = { i, path, key: [...path, i].join('.'), d, q, x, z, h, chain: C }; let pl = d.plan;
-      if (pl.type === 'points') { const k = q.dir === 'B' ? 1 : 0; seg.spur = geomFrom(pl.legs[1 - k], x, z, h); pl = pl.legs[k]; }
-      Object.assign(seg, geomFrom(pl, x, z, h, q.dir));
+      if (pl.type === 'points' && q.rev) {
+        // laid heel first, to bring two lines together: the line arrives at the far end of route k and leaves from the toe
+        const k = q.dir === 'B' ? 1 : 0, o = geomFrom(pl.legs[k], 0, 0, 0), th = h + Math.PI - o.h1, c = Math.cos(th), sn = Math.sin(th), tx = x - (o.x1 * c - o.z1 * sn), tz = z - (o.x1 * sn + o.z1 * c);
+        seg.spur = geomFrom(pl.legs[1 - k], tx, tz, th); Object.assign(seg, geomFrom(pl.legs[k], tx, tz, th)); seg.rev = true; seg.cont = { x: tx, z: tz, h: th + Math.PI };
+      } else {
+        if (pl.type === 'points') { const k = q.dir === 'B' ? 1 : 0; seg.spur = geomFrom(pl.legs[1 - k], x, z, h); pl = pl.legs[k]; }
+        Object.assign(seg, geomFrom(pl, x, z, h, q.dir));
+      }
       segs.push(seg); C.segs.push(seg);
       if (seg.spur && Array.isArray(q.br)) seg.br = run(q.br, [...path, i], seg.spur.x1, seg.spur.z1, seg.spur.h1, seg);
-      x = seg.x1; z = seg.z1; h = seg.h1;
+      if (seg.cont) ({ x, z, h } = seg.cont); else { x = seg.x1; z = seg.z1; h = seg.h1; }
     }
     C.end = { x, z, h };
     return C;
@@ -3669,6 +3675,30 @@ function segPt(s, u, w) {
 const segHead = (s, u) => (s.R ? s.h + s.sg * s.A * u : s.h);
 const loopClosed = end => { const dh = ((end.h % (2 * Math.PI)) + 3 * Math.PI) % (2 * Math.PI) - Math.PI; return Math.hypot(end.x, end.z) < 2 && Math.abs(dh) < 0.5 * D2R; };
 const defOf = ref => pieceDefs().find(e => e.ref === ref);
+// the running lines: each piece's route, and its points' other route
+function trackEdges(segs) {
+  const out = [];
+  for (const g of segs) {
+    const stop = g.d.plan.type === 'end';
+    g._m = { g, seg: g, kind: 'main', L: stop ? Math.max(4, g.len * 0.92 - 7) : g.len, stop };
+    g._s = g.spur ? { g: g.spur, seg: g, kind: 'spur', L: g.spur.len } : null;
+    out.push(g._m); if (g._s) out.push(g._s);
+  }
+  return out;
+}
+// every track end, grouped where ends meet nose to nose (within 3 mm and in line), whichever chain they belong to
+function trackNodes(edges) {
+  const nodes = [], grid = new Map(), cell = (x, z) => Math.round(x / 10) + ',' + Math.round(z / 10);
+  const port = (e, end) => {
+    const g = e.g, h = end ? g.h1 : g.h, sg = end ? 1 : -1, p = { e, end, x: end ? g.x1 : g.x, z: end ? g.z1 : g.z, ox: sg * Math.cos(h), oz: sg * Math.sin(h), block: !!(end && e.stop) };
+    let n = null;
+    for (let i = -1; i <= 1 && !n; i++) for (let j = -1; j <= 1 && !n; j++) for (const m of grid.get((Math.round(p.x / 10) + i) + ',' + (Math.round(p.z / 10) + j)) || []) if (Math.hypot(m.x - p.x, m.z - p.z) < 3 && Math.abs(m.ax * p.oz - m.az * p.ox) < 0.07) { n = m; break; }
+    if (!n) { n = { x: p.x, z: p.z, ax: p.ox, az: p.oz, ports: [] }; nodes.push(n); const k = cell(p.x, p.z); (grid.get(k) || grid.set(k, []).get(k)).push(n); }
+    n.ports.push(p); p.n = n; if (end) e.n1 = p; else e.n0 = p;
+  };
+  for (const e of edges) { port(e, 0); port(e, 1); }
+  return nodes;
+}
 // the array a chain lives in; make = create the branch array on a set of points that has none yet
 function chainArr(path, make) {
   let a = S.layout.seq;
@@ -3736,6 +3766,13 @@ function drawPlan() {
     if (pt === 'end') { const p = T(...segPt(s, 0.92, 0)); c.fillStyle = '#d1432b'; c.beginPath(); c.arc(p[0], p[1], Math.max(4, 14 * PV.s), 0, Math.PI * 2); c.fill(); }
     c.strokeStyle = '#1b1c1f'; c.lineWidth = Math.max(1, 2 * PV.s); across(s, 0, -hw, hw);
   }
+  // where lines meet up (green) and where track just stops (red)
+  for (const n of trackNodes(trackEdges(segs))) {
+    const ps = n.ports, p = T(n.x, n.z);
+    const join = ps.length > 1 && (new Set(ps.map(q => q.e.seg.chain.key)).size > 1 || ps.some(q => q.e.kind === 'spur' && q.end === 1));
+    if (join) { c.fillStyle = '#4caf6e'; c.strokeStyle = '#1b1c1f'; c.lineWidth = 2; c.beginPath(); c.arc(p[0], p[1], Math.max(4, 9 * PV.s), 0, Math.PI * 2); c.fill(); c.stroke(); }
+    else if (ps.length === 1 && !ps[0].block && (ps[0].e.kind === 'spur' || !ps[0].e.seg.chain.main) && ps[0].end === 1) { const q = ps[0], a = Math.atan2(q.oz, q.ox) + Math.PI / 2, l = Math.max(5, hw * 0.8 * PV.s); c.strokeStyle = '#d1432b'; c.lineWidth = Math.max(2, 4 * PV.s); c.beginPath(); c.moveTo(p[0] + Math.cos(a) * l, p[1] + Math.sin(a) * l); c.lineTo(p[0] - Math.cos(a) * l, p[1] - Math.sin(a) * l); c.stroke(); }
+  }
   // special track on top: platforms, tunnel covers, bridge girders
   for (const s of segs) {
     const sp = s.q.sp; if (!sp) continue;
@@ -3782,7 +3819,7 @@ function renderPlanStat() {
   }
   $('#pstat').innerHTML = h;
 }
-const dirName = (q, d) => (d?.plan.type === 'curve' ? (q.dir === 'R' ? 'right' : 'left') : d?.plan.type === 'points' ? (q.dir === 'B' ? 'branch route' : 'through route') : '');
+const dirName = (q, d) => (d?.plan.type === 'curve' ? (q.dir === 'R' ? 'right' : 'left') : d?.plan.type === 'points' ? (q.dir === 'B' ? 'branch route' : 'through route') + (q.rev ? ', merging' : '') : '');
 function renderPlanCur() {
   const a = lcFix(), inBr = LC.path.length > 0; let lab;
   const where = inBr ? `Branch ${LC.path.length > 1 ? '(' + LC.path.length + ' deep) ' : ''}off points` : 'Main line';
@@ -3795,7 +3832,8 @@ function renderPlanCur() {
   h += `<button data-lc="flip" title="Flip a curve, or swap which route of the points the line follows (R)"${(q || a.length) ? '' : ' disabled'}>Flip</button>`;
   h += `<button data-lc="del" title="Remove this piece (Delete)"${(q || a.length) ? '' : ' disabled'}>${q ? 'Remove' : 'Remove last'}</button>`;
   if (q) h += `<span class="seg2"><button data-lc="mode" data-m="replace" aria-pressed="${LC.mode === 'replace'}" class="${LC.mode === 'replace' ? 'on' : ''}">Swap</button><button data-lc="mode" data-m="insert" aria-pressed="${LC.mode === 'insert'}" class="${LC.mode === 'insert' ? 'on' : ''}">Insert after</button></span>`;
-  if (pts) h += `<button class="tool go" data-lc="branch" title="Carry on building along this set of points' other route (B)">Build on the branch ▸</button>`;
+  if (pts) h += `<button data-lc="turn" title="Lay these points the other way round, so lines merge instead of split (T)">Turn round</button><button class="tool go" data-lc="branch" title="Carry on building along this set of points' other route (B)">Build on the branch ▸</button>`;
+  if (inBr) h += `<button class="tool go" data-lc="join" title="Finish this branch into the nearest open track end">Join up</button>`;
   if (inBr) h += `<button class="tool" data-lc="up" title="Back to the line these points sit on (B)">◂ Back to the ${LC.path.length > 1 ? 'parent line' : 'main line'}</button>`;
   $('#pcur').innerHTML = h;
 }
@@ -3806,7 +3844,7 @@ function renderPlanBar() {
   for (const d of defs) {
     const pl = d.plan, lab = d.stock ? `${d.label} · ${pl.type === 'curve' ? 'R' + fmtLn(pl.R) + ' ' + (+pl.A.toFixed(1)) + '°' : fmtL(pl.len)}` : d.label;
     const btns = pl.type === 'curve' ? `<button data-pa="${esc(d.ref)}|L" aria-label="Add ${esc(d.label)} turning left">${arrowL}</button><button data-pa="${esc(d.ref)}|R" aria-label="Add ${esc(d.label)} turning right">${arrowR}</button>`
-      : pl.type === 'points' ? `<button data-pa="${esc(d.ref)}|A" aria-label="Add ${esc(d.label)}, through route">Through</button><button data-pa="${esc(d.ref)}|B" aria-label="Add ${esc(d.label)}, branch route">Branch</button>`
+      : pl.type === 'points' ? `<button data-pa="${esc(d.ref)}|A" aria-label="Add ${esc(d.label)}, through route">Through</button><button data-pa="${esc(d.ref)}|B" aria-label="Add ${esc(d.label)}, branch route">Branch</button><button data-pa="${esc(d.ref)}|A|rev" aria-label="Add ${esc(d.label)} the other way round, to merge a branch back in" title="Laid the other way round, so a branch can join back in">Merge</button>`
       : `<button data-pa="${esc(d.ref)}|" aria-label="Add ${esc(d.label)}">+</button>`;
     h += `<div class="pc ${d.stock ? 'st' : ''}"><span>${esc(lab)}</span>${btns}</div>`;
   }
@@ -3818,7 +3856,7 @@ function planChanged(refit) { if (refit) PV.fitted = false; commit(); drawPlan()
 $('#pal').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return; const P = S.P;
   if (b.dataset.pa) {
-    const [ref, dir] = b.dataset.pa.split('|'), node = dir ? { ref, dir } : { ref }, a = lcFix(), arr = chainArr(LC.path, true);
+    const [ref, dir, rv] = b.dataset.pa.split('|'), node = dir ? { ref, dir } : { ref }, a = lcFix(), arr = chainArr(LC.path, true); if (rv) node.rev = true;
     if (LC.i == null) arr.push(node);
     else if (LC.mode === 'insert') { arr.splice(LC.i + 1, 0, node); LC.i++; }
     else {
@@ -3858,6 +3896,11 @@ function lcAct(k) {
       if (q.br?.length) toast('Removed the points and the branch built on them. Undo brings them back.');
       planChanged(false); return;
     }
+    case 'turn': {
+      const q = LC.i != null ? a[LC.i] : null; if (!q || defOf(q.ref)?.plan.type !== 'points') { toast('Pick a set of points first'); return; }
+      if (q.rev) delete q.rev; else q.rev = true; status(q.rev ? 'Points turned round: lines now merge here' : 'Points turned back: the line splits here'); planChanged(false); return;
+    }
+    case 'join': joinBranch(); return;
     case 'branch': {
       const q = LC.i != null ? a[LC.i] : null; if (!q || defOf(q.ref)?.plan.type !== 'points') { toast('Pick a set of points first'); return; }
       LC.path = [...LC.path, LC.i]; LC.i = null; chainArr(LC.path, true); planChanged(false); status('Building on the branch: pieces you add now go off the other route');
@@ -3908,33 +3951,34 @@ function printSpecials() {
   if (!made && !upd) { toast('Make a station or tunnel first: shift-drag along the track'); return; }
   commit(); renderList(); toast(`${made ? `Added ${made} part${made > 1 ? 's' : ''}` : ''}${made && upd ? ', ' : ''}${upd ? `updated ${upd}` : ''} under Scenery & extras. Open one to see it and print it.`);
 }
-function autoClose() {
-  const { main: segs, end } = walk(), P = S.P;
-  if (!segs.length) { toast('Lay a few pieces first, then Auto-close finishes the loop'); return; }
-  const A = (360 / P.stockN) * D2R, R = P.stockR, SL = P.stockS, TAU = Math.PI * 2, mod = (a, m) => ((a % m) + m) % m;
-  const turn = segs.reduce((a, s) => a + (s.R ? s.sg * s.A : 0), 0), dir = turn > 0.01 ? 1 : -1;
-  let T = dir > 0 ? mod(-end.h, TAU) : -mod(end.h, TAU); if (Math.abs(T) > TAU - 1e-4 || Math.abs(T) < 1e-4) T = 0;
+// pieces from a pose (p0, h0) to the origin heading along +x: up to two groups of your curves with straights round them, filler pieces for odd gaps
+function solveClose(p0, h0, dir) {
+  const P = S.P, A = (360 / P.stockN) * D2R, R = P.stockR, TAU = Math.PI * 2, mod = (a, m) => ((a % m) + m) % m;
+  let T = dir > 0 ? mod(-h0, TAU) : -mod(h0, TAU); if (Math.abs(T) > TAU - 1e-4 || Math.abs(T) < 1e-4) T = 0;
   const nC = Math.round(Math.abs(T) / A), resid = Math.abs(T) - nC * A;
   const tv = h => [Math.cos(h), Math.sin(h)], arcD = (h, sg, th) => [sg * R * (-Math.sin(h) + Math.sin(h + sg * th)), sg * R * (Math.cos(h) - Math.cos(h + sg * th))];
-  const p0 = [end.x, end.z], h0 = end.h; let best = null;
-  const solve = (g1, g2, extra) => {   // g = {sg, th}; straights a, b, c around the two curve groups
+  let best = null;
+  const solve = (g1, g2, sc) => {
     const h1 = h0 + g1.sg * g1.th, h2 = h1 + g2.sg * g2.th, C1 = arcD(h0, g1.sg, g1.th), C2 = arcD(h1, g2.sg, g2.th);
-    const gap = Math.hypot(p0[0] + C1[0] + C2[0], p0[1] + C1[1] + C2[1]), rhs = [-(p0[0] + C1[0] + C2[0]), -(p0[1] + C1[1] + C2[1])], t0 = tv(h0), t1 = tv(h1), t2 = tv(h2);
-    const pairs = [[t0, t1, 'ab'], [t0, t2, 'ac'], [t1, t2, 'bc']];
-    if (gap < 1) { const cost = 0; if (!best || cost < best.cost) best = { g1, g2, L: { a: 0, b: 0, c: 0 }, cost, extra }; return; }
-    for (const [u, v, k] of pairs) {
+    const rhs = [-(p0[0] + C1[0] + C2[0]), -(p0[1] + C1[1] + C2[1])], gap = Math.hypot(rhs[0], rhs[1]), t0 = tv(h0), t1 = tv(h1), t2 = tv(h2);
+    if (gap < 1) { if (!best || 0 < best.cost) best = { g1, g2, L: { a: 0, b: 0, c: 0 }, cost: 0, sc }; return; }
+    for (const [u, v, k] of [[t0, t1, 'ab'], [t0, t2, 'ac'], [t1, t2, 'bc']]) {
       const det = u[0] * v[1] - u[1] * v[0]; if (Math.abs(det) < 1e-6) continue;
       const x = (rhs[0] * v[1] - rhs[1] * v[0]) / det, y = (u[0] * rhs[1] - u[1] * rhs[0]) / det; if (x < -0.5 || y < -0.5) continue;
       const L = { a: 0, b: 0, c: 0 }; L[k[0]] = Math.max(0, x); L[k[1]] = Math.max(0, y);
-      const tiny = ['a', 'b', 'c'].filter(q => L[q] > 0.8 && L[q] < 20).length;
-      const cost = L.a + L.b + L.c + (g1.th + g2.th) * R * 0.25 + tiny * 2000; if (!best || cost < best.cost) best = { g1, g2, L, cost, extra };
+      const tiny = ['a', 'b', 'c'].filter(q => L[q] > 0.8 && L[q] < 20).length, cost = L.a + L.b + L.c + (g1.th + g2.th) * R * 0.25 + tiny * 2000;
+      if (!best || cost < best.cost) best = { g1, g2, L, cost, sc };
     }
-    for (const [u, k] of [[t0, 'a'], [t2, 'c']]) { const along = rhs[0] * u[0] + rhs[1] * u[1], off = Math.abs(rhs[0] * -u[1] + rhs[1] * u[0]); if (along > 0 && off < 1) { const L = { a: 0, b: 0, c: 0 }; L[k] = along; const cost = along; if (!best || cost < best.cost) best = { g1, g2, L, cost, extra }; } }
+    for (const [u, k] of [[t0, 'a'], [t2, 'c']]) { const along = rhs[0] * u[0] + rhs[1] * u[1], off = Math.abs(rhs[0] * -u[1] + rhs[1] * u[0]); if (along > 0 && off < 1) { const L = { a: 0, b: 0, c: 0 }; L[k] = along; if (!best || along < best.cost) best = { g1, g2, L, cost: along, sc }; } }
   };
-  for (let m = 0; m <= nC; m++) solve({ sg: dir, th: m * A }, { sg: dir, th: (nC - m) * A + resid }, null);
-  if (!best) for (let k = 1; k <= 4; k++) for (const sg of [1, -1]) { solve({ sg, th: k * A }, { sg: -sg, th: k * A }, null); }
-  if (!best) { toast('Auto-close could not find a route from here. Add a curve or two by hand and try again.'); return; }
-  const add = [], made = []; let lost = 0;
+  for (let m = 0; m <= nC; m++) solve({ sg: dir, th: m * A }, { sg: dir, th: (nC - m) * A + resid }, false);
+  // already heading the right way but off to one side: an S of your curves each way
+  if (!best && nC === 0 && resid < 1e-3) for (let k = 1; k <= 4; k++) for (const sg of [1, -1]) solve({ sg, th: k * A }, { sg: -sg, th: k * A }, true);
+  return best ? { ...best, resid: best.sc ? 0 : resid, A, R } : null;
+}
+// turn a solution into layout pieces, designing printed fillers where your own pieces don't fit
+function buildClose(best) {
+  const P = S.P, SL = P.stockS, add = [], made = []; let lost = 0;
   const findOrMake = (kind, match, name, p) => { let it = S.items.find(i => i.kind === kind && match(i)); if (!it) { it = mkItem(kind, name, p); S.items.push(it); made.push(name); } return it.id; };
   const fill = len => {
     if (len < 0.8) return; let n = Math.floor((len + 1) / SL), rem = Math.max(0, len - n * SL);
@@ -3944,15 +3988,50 @@ function autoClose() {
     if (rem >= 8) add.push({ ref: findOrMake('straight', i => Math.abs(i.len - L) < 0.15, `Filler straight ${L} mm`, { len: L, split: 'auto' }) }); else lost += rem;
   };
   const curves = g => {
-    const n = Math.round((g.th - (g === best.g2 ? resid : 0)) / A), d = g.sg > 0 ? 'R' : 'L';
+    const last = g === best.g2, n = Math.round((g.th - (last ? best.resid : 0)) / best.A), d = g.sg > 0 ? 'R' : 'L';
     for (let i = 0; i < n; i++) add.push({ ref: 'stockC', dir: d });
-    if (g === best.g2 && resid * (180 / Math.PI) > 0.3) { const ang = Math.round(resid / D2R * 10) / 10; add.push({ ref: findOrMake('curve', i => Math.abs(i.radius - R) < 0.5 && Math.abs(i.angle - ang) < 0.1, `Filler curve ${ang}°`, { radius: R, angle: ang, split: 'auto' }), dir: d }); }
+    if (last && best.resid * (180 / Math.PI) > 0.3) { const ang = Math.round(best.resid / D2R * 10) / 10; add.push({ ref: findOrMake('curve', i => Math.abs(i.radius - best.R) < 0.5 && Math.abs(i.angle - ang) < 0.1, `Filler curve ${ang}°`, { radius: best.R, angle: ang, split: 'auto' }), dir: d }); }
   };
   fill(best.L.a); curves(best.g1); fill(best.L.b); curves(best.g2); fill(best.L.c);
-  if (!add.length) { toast('The loop is already closed'); return; }
-  S.layout.seq.push(...add); LC.path = []; LC.i = null; PV.fitted = false; commit(); renderList(); renderPlanBar(); drawPlan();
-  const nS = add.filter(q => q.ref === 'stockS').length, nCv = add.filter(q => q.ref === 'stockC').length, nP = add.length - nS - nCv;
-  toast(`Added ${[nS && `${nS} of your straights`, nCv && `${nCv} of your curves`, nP && `${nP} printed piece${nP > 1 ? 's' : ''}${made.length ? ` (${made.length} new filler${made.length > 1 ? 's' : ''} in your parts list)` : ''}`].filter(Boolean).join(', ')}${lost > 0.5 ? `, leaving a ${lost.toFixed(1)} mm gap` : ''}`);
+  return { add, made, lost };
+}
+function closeToast(r, what) {
+  const { add, made, lost } = r, nS = add.filter(q => q.ref === 'stockS').length, nCv = add.filter(q => q.ref === 'stockC').length, nP = add.length - nS - nCv;
+  toast(`${what}: ${[nS && `${nS} of your straights`, nCv && `${nCv} of your curves`, nP && `${nP} printed piece${nP > 1 ? 's' : ''}${made.length ? ` (${made.length} new filler${made.length > 1 ? 's' : ''} in your parts list)` : ''}`].filter(Boolean).join(', ')}${lost > 0.5 ? `, leaving a ${lost.toFixed(1)} mm gap` : ''}`);
+}
+function autoClose() {
+  if (LC.path.length) { joinBranch(); return; }
+  const { main: segs, end } = walk();
+  if (!segs.length) { toast('Lay a few pieces first, then Auto-close finishes the loop'); return; }
+  if (loopClosed(end)) { toast('The loop is already closed'); return; }
+  const turn = segs.reduce((a, s) => a + (s.R ? s.sg * s.A : 0), 0), dir = turn > 0.01 ? 1 : -1;
+  const best = solveClose([end.x, end.z], end.h, dir) || solveClose([end.x, end.z], end.h, -dir);
+  if (!best) { toast('Auto-close could not find a route from here. Add a curve or two by hand and try again.'); return; }
+  const r = buildClose(best); if (!r.add.length) { toast('The loop is already closed'); return; }
+  S.layout.seq.push(...r.add); LC.path = []; LC.i = null; PV.fitted = false; commit(); renderList(); renderPlanBar(); drawPlan();
+  closeToast(r, 'Added');
+}
+// Roller Coaster Tycoon's "complete the circuit", for a branch: run it into the nearest open end of track that faces it
+function joinBranch() {
+  const W = walk(), C = W.chains.find(c => c.key === LC.path.join('.')); if (!C) return;
+  const nodes = trackNodes(trackEdges(W.segs)), e = C.end;
+  const open = nodes.filter(n => n.ports.length === 1 && !n.ports[0].block && Math.hypot(n.x - e.x, n.z - e.z) > 3).map(n => n.ports[0]).sort((a, b) => Math.hypot(a.x - e.x, a.z - e.z) - Math.hypot(b.x - e.x, b.z - e.z));
+  if (!open.length) { toast('No open track end to join. Lay a set of points with Merge where the branch should come back in.'); return; }
+  // try the dozen nearest and take the shortest run of track, not just the nearest end
+  let pick = null;
+  for (const q of open.slice(0, 12)) {
+    const th = Math.atan2(-q.oz, -q.ox), c = Math.cos(-th), sn = Math.sin(-th), dx = e.x - q.x, dz = e.z - q.z, p0 = [dx * c - dz * sn, dx * sn + dz * c], h0 = e.h - th;
+    const dh = ((-h0 % (2 * Math.PI)) + 3 * Math.PI) % (2 * Math.PI) - Math.PI, d1 = dh >= 0 ? 1 : -1;
+    for (const dir of [d1, -d1]) { const best = solveClose(p0, h0, dir); if (!best) continue; const len = best.L.a + best.L.b + best.L.c + (best.g1.th + best.g2.th) * best.R; if (!pick || len < pick.len) pick = { q, best, len }; }
+  }
+  if (!pick) { toast('Couldn’t find a way to join up from here. Point the branch roughly at the track you want and try again.'); return; }
+  const far = Math.hypot(pick.q.x - e.x, pick.q.z - e.z), now = performance.now();
+  if (pick.len > 2.5 * far + 500 && !(LC.joinAsk && now - LC.joinAsk < 8000)) { LC.joinAsk = now; toast(`The only way in from here is a long way round (${(pick.len / 1000).toFixed(1)} m of track). Space the points further apart, or press Join up again to lay it anyway.`); return; }
+  LC.joinAsk = 0;
+  const q = pick.q, r = buildClose(pick.best), where = q.e.kind === 'spur' ? `the other route of ${q.e.seg.d.label}` : q.e.seg.chain.main ? 'the main line' : 'another branch';
+  if (!r.add.length) { toast(`This branch already meets ${where}`); return; }
+  chainArr(LC.path, true).push(...r.add); LC.i = null; commit(); renderList(); renderPlanBar(); drawPlan();
+  closeToast(r, `Joined to ${where}`);
 }
 // pointer: drag pans; click picks a piece (click it again to flip it); shift-drag or middle-drag sweeps pieces for special track
 let drag = null;
@@ -4000,6 +4079,7 @@ function planKey(e) {
   else if (k === 'Escape') { if (LSEL.size) { LSEL.clear(); drawPlan(); } else lcAct('end'); }
   else if (k === 'Home') lcAct('home'); else if (k === 'End') lcAct('end');
   else if (k === 'i' || k === 'I') { LC.mode = LC.mode === 'insert' ? 'replace' : 'insert'; renderPlanCur(); }
+  else if (k === 't' || k === 'T') lcAct('turn');
   else return false;
   e.preventDefault(); return true;
 }
@@ -4077,31 +4157,24 @@ const SIM = { key: '', net: null, trains: [], pts: {}, off: new Set(), cam: 'fre
 const VMAX = 420, ACC = 240, GAP = 14;
 const simKey = () => JSON.stringify([S.layout.seq, S.P, S.trains, [...SIM.off], S.items.filter(i => isVeh(i) || G.KINDS[i.kind].cat === 'track').map(keyOf)]);
 function simNet() {
-  const { segs, chains, main, end } = walk(), closed = main.length > 0 && loopClosed(end);
-  for (const g of segs) {
-    const stop = g.d.plan.type === 'end';
-    g._m = { g, seg: g, kind: 'main', L: stop ? Math.max(4, g.len * 0.92 - 7) : g.len, stop };
-    g._s = g.spur ? { g: g.spur, seg: g, kind: 'spur', L: g.spur.len } : null;
-  }
-  for (const C of chains) C.segs.forEach((g, p) => {
-    g._next = C.segs[p + 1] || (C.main && closed ? C.segs[0] : null);
-    g._prev = C.segs[p - 1] || (C.main && closed ? C.segs[C.segs.length - 1] : null);
-    g._up = p === 0 && !C.main ? C.parent : null;
-  });
-  for (const g of segs) g._brFirst = g.br && g.br.segs.length ? g.br.segs[0] : null;
+  const { segs, main, end } = walk(), closed = main.length > 0 && loopClosed(end), edges = trackEdges(segs);
+  trackNodes(edges);
   return { segs, main, n: segs.length, closed, len: main.reduce((a, g) => a + g._m.L, 0), pts: segs.filter(g => g.spur) };
 }
-// the edge entered when leaving edge e at its far end (d > 0) or its start (d < 0); null at a dead end
+// does the far end of a set of points' other route lead anywhere?
+const spurJoined = g => !!(g._s && g._s.n1 && g._s.n1.n.ports.length > 1);
+// the edge entered when leaving edge e at its far end (d > 0) or its start (d < 0); null at a dead end.
+// Track ends that meet nose to nose connect whatever chain they belong to; at the toe of a set of points the lever decides.
 function nextEdge(net, e, d) {
-  const g = e.seg;
-  if (d > 0) {
-    if (e.stop) return null;
-    const n = e.kind === 'spur' ? g._brFirst : g._next; if (!n) return null;
-    return { e: n._s && SIM.pts[n.key] ? n._s : n._m, d: 1 };
+  if (d > 0 && e.stop) return null;
+  const p = d > 0 ? e.n1 : e.n0; if (!p) return null;
+  const c = p.n.ports.filter(q => q !== p && !q.block && q.ox * p.ox + q.oz * p.oz < 0); if (!c.length) return null;
+  let q = c[0];
+  if (c.length > 1) {
+    const sp = c.find(o => o.e.kind === 'spur' && o.end === 0), mn = sp && c.find(o => o.e === sp.e.seg._m && o.end === 0);
+    q = sp && mn ? (SIM.pts[sp.e.seg.key] ? sp : mn) : c.reduce((a, o) => (o.ox * p.ox + o.oz * p.oz < a.ox * p.ox + a.oz * p.oz ? o : a));
   }
-  const p = g._prev; if (p) return p._m.stop ? null : { e: p._m, d: -1 };
-  if (g._up) return { e: g._up._s, d: -1 };
-  return null;
+  return { e: q.e, d: q.end === 0 ? 1 : -1 };
 }
 function step(net, p, dist, seen) {
   let { e, s, d } = p;
@@ -4133,7 +4206,7 @@ function simReset() {
     if (!start) { st.msg = 'No room left on the track'; continue; }
     const h = step(net, start, st.len);
     if (h.rem > 0 || (net.closed && used + st.len + GAP * 2 > net.len)) { st.msg = 'No room left on the track'; continue; }
-    st.head = { e: h.e, s: h.s, d: 1 }; st.on = true; used += st.len + gap;
+    st.head = { e: h.e, s: h.s, d: h.d }; st.on = true; used += st.len + gap;
     const nx = step(net, h, gap); start = nx.rem > 0 ? null : nx;
   }
 }
@@ -4221,10 +4294,10 @@ function simTick(dt) {
   simLocks();
 }
 function stopMsg(p) {
-  if (p.e.kind === 'spur' && !p.e.seg._brFirst) return 'In the siding';
-  if (p.e.stop && p.d > 0) return 'At the buffers';
-  if (p.d < 0) { const g = p.e.seg._prev; if (g && g._m.stop) return 'At the buffers'; }
-  return p.e.seg.chain.main ? 'At the end of the line' : 'At the end of the branch';
+  const e = p.e, port = p.d > 0 ? e.n1 : e.n0;
+  if ((e.stop && p.d > 0) || (port && port.n.ports.some(q => q.block))) return 'At the buffers';
+  if (e.kind === 'spur' && p.d > 0) return 'In the siding';
+  return e.seg.chain.main ? 'At the end of the line' : 'At the end of the branch';
 }
 function simLocks() {
   for (const g of SIM.net.pts) { const busy = SIM.trains.some(st => st.on && st.seen && (st.seen.has(g._m) || st.seen.has(g._s))); const b = $(`#rpal [data-rpt="${g.key}"]`); if (b) b.classList.toggle('lock', busy); }
@@ -4310,7 +4383,7 @@ function renderRunBar() {
     if (st.on) p += `<button data-rstop="${st.id}" aria-label="Stop ${esc(st.name)}" title="Stop">■</button><input type="range" min="-100" max="100" step="5" value="${Math.round(st.thr * 100)}" data-rthr="${st.id}" aria-label="${esc(st.name)} throttle: left reverses, right goes forward"><output data-rspd="${st.id}">${spdTxt(st)}</output>`;
     p += `<label class="tog"><input type="checkbox" data-ron="${st.id}"${SIM.off.has(st.id) ? '' : ' checked'}>On track</label></div>`;
   }
-  if (net.pts.length) { p += '<span class="sep"></span>'; net.pts.forEach((g, n) => { const alt = g._brFirst ? 'branch' : 'siding'; p += `<button class="tool pts${SIM.pts[g.key] ? ' on' : ''}" data-rpt="${g.key}" data-alt="${alt}" title="${esc(g.d.label)}">Points ${n + 1}: ${SIM.pts[g.key] ? alt : 'main'}</button>`; }); }
+  if (net.pts.length) { p += '<span class="sep"></span>'; net.pts.forEach((g, n) => { const alt = spurJoined(g) ? 'branch' : 'siding'; p += `<button class="tool pts${SIM.pts[g.key] ? ' on' : ''}" data-rpt="${g.key}" data-alt="${alt}" title="${esc(g.d.label)}">Points ${n + 1}: ${SIM.pts[g.key] ? alt : 'main'}</button>`; }); }
   const live = SIM.trains.filter(s => s.on);
   p += `<span class="sep"></span><select data-rcam aria-label="Camera"><option value="free">Free camera</option>${live.map(s => `<option value="chase:${s.id}">Follow ${esc(s.name)}</option><option value="cab:${s.id}">Cab ride: ${esc(s.name)}</option>`).join('')}</select>`;
   p += `<button class="tool" data-ra="edit">Edit trains</button>`;
